@@ -79,19 +79,50 @@ for script in "${SCRIPTS[@]}"; do
     echo "  Enabled: ${script}"
 done
 
-# --- Start services ---
+# --- (Re)start services ---
+# restart (not start) so an already-running bridge picks up new code.
 echo ""
-echo "Starting bridge service..."
-systemctl --user start kwin-dbus-bridge.service
+echo "Restarting bridge service..."
+systemctl --user restart kwin-dbus-bridge.service
 
-echo ""
-echo "Reconfiguring KWin to load scripts..."
 if command -v qdbus6 &>/dev/null; then
-    qdbus6 org.kde.KWin /KWin reconfigure 2>/dev/null || true
+    QDBUS=qdbus6
 elif command -v qdbus &>/dev/null; then
-    qdbus org.kde.KWin /KWin reconfigure 2>/dev/null || true
+    QDBUS=qdbus
 else
-    echo "  Run 'qdbus org.kde.KWin /KWin reconfigure' manually or restart KWin"
+    QDBUS=""
+fi
+
+# Wait for the bridge to own its bus name before scripts push state to it.
+for _ in $(seq 1 50); do
+    if dbus-send --session --print-reply --dest=org.kde.kwin.Scripted \
+        /Bridge org.kde.kwin.Scripted.Bridge.Ping &>/dev/null; then
+        break
+    fi
+    sleep 0.1
+done
+
+# A restarted bridge starts empty and the scripts only send their full state
+# when they load, so reload them. This also picks up updated script code.
+echo ""
+echo "Reloading KWin scripts..."
+if [ -n "${QDBUS}" ] && ${QDBUS} org.kde.KWin /Scripting &>/dev/null; then
+    for script in "${SCRIPTS[@]}"; do
+        ${QDBUS} org.kde.KWin /Scripting org.kde.kwin.Scripting.unloadScript "${script}" &>/dev/null || true
+    done
+    for script in "${SCRIPTS[@]}"; do
+        main="${KWIN_SCRIPTS_DIR}/${script}/contents/code/main.js"
+        [ -f "${main}" ] || continue
+        ${QDBUS} org.kde.KWin /Scripting org.kde.kwin.Scripting.loadScript "${main}" "${script}" &>/dev/null || true
+    done
+    # loadScript only queues scripts; start() runs them.
+    ${QDBUS} org.kde.KWin /Scripting org.kde.kwin.Scripting.start &>/dev/null || true
+    for script in "${SCRIPTS[@]}"; do
+        loaded=$(${QDBUS} org.kde.KWin /Scripting org.kde.kwin.Scripting.isScriptLoaded "${script}" 2>/dev/null || echo false)
+        echo "  ${script}: $([ "${loaded}" = "true" ] && echo loaded || echo "NOT loaded")"
+    done
+else
+    echo "  KWin not reachable over D-Bus; scripts will load on next login (or restart KWin)"
 fi
 
 echo ""

@@ -4,6 +4,7 @@
 
 ### Fixed
 
+- `install.sh` now restarts the bridge (instead of `start`, which left an already-running bridge on old code) and reloads the KWin scripts so the restarted bridge is repopulated and updated scripts take effect without logging out.
 - When focus went to no window, the bridge rejected the `null` update and `/ActiveWindow Get()` kept returning the previously active window. It now returns `{}` and emits `Changed("{}")`.
 
 ### Performance
