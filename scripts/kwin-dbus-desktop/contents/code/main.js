@@ -31,8 +31,11 @@ function sendCurrentDesktop() {
     callDBus(BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE, "UpdateDesktopList", serializeAllDesktops());
 }
 
+// Switching desktops doesn't change the desktop list, so only send the
+// current desktop here; the list is resent on desktopsChanged.
 workspace.currentDesktopChanged.connect(function() {
-    sendCurrentDesktop();
+    callDBus(BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE, "NotifyDesktopChanged",
+        serializeDesktop(workspace.currentDesktop));
 });
 
 workspace.desktopsChanged.connect(function() {

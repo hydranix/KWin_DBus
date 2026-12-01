@@ -29,16 +29,30 @@ IFACE_CURSOR = f"{BUS_NAME}.Cursor"
 
 
 class WindowStore:
-    """Shared cached state for all D-Bus objects."""
+    """Shared cached state for all D-Bus objects.
+
+    Serialized JSON for the common read paths is cached and only rebuilt
+    after a mutation, so repeated queries don't re-encode the whole store.
+    """
 
     def __init__(self):
         self.active_window = None
+        self.active_window_json = "{}"
         self.windows = {}
-        self.current_desktop = None
-        self.all_desktops = []
+        self.current_desktop_json = "{}"
+        self.all_desktops_json = "[]"
         self.current_activity = ""
         self.cursor_x = 0.0
         self.cursor_y = 0.0
+        self._windows_json = None
+
+    def windows_changed(self):
+        self._windows_json = None
+
+    def windows_json(self):
+        if self._windows_json is None:
+            self._windows_json = json.dumps(list(self.windows.values()))
+        return self._windows_json
 
 
 def _parse_json(raw, fallback=None):
@@ -59,7 +73,7 @@ class ActiveWindowObject(dbus.service.Object):
 
     @dbus.service.method(IFACE_ACTIVE, in_signature="", out_signature="s")
     def Get(self):
-        return json.dumps(self._store.active_window or {})
+        return self._store.active_window_json
 
     @dbus.service.signal(IFACE_ACTIVE, signature="s")
     def Changed(self, json_data):
@@ -73,7 +87,7 @@ class WindowsObject(dbus.service.Object):
 
     @dbus.service.method(IFACE_WINDOWS, in_signature="", out_signature="s")
     def GetAll(self):
-        return json.dumps(list(self._store.windows.values()))
+        return self._store.windows_json()
 
     @dbus.service.method(IFACE_WINDOWS, in_signature="s", out_signature="s")
     def GetById(self, window_id):
@@ -137,11 +151,11 @@ class DesktopObject(dbus.service.Object):
 
     @dbus.service.method(IFACE_DESKTOP, in_signature="", out_signature="s")
     def GetCurrent(self):
-        return json.dumps(self._store.current_desktop or {})
+        return self._store.current_desktop_json
 
     @dbus.service.method(IFACE_DESKTOP, in_signature="", out_signature="s")
     def GetAll(self):
-        return json.dumps(self._store.all_desktops)
+        return self._store.all_desktops_json
 
     @dbus.service.method(IFACE_DESKTOP, in_signature="", out_signature="s")
     def GetCurrentActivity(self):
@@ -213,6 +227,7 @@ class BridgeObject(dbus.service.Object):
         if data is None:
             return
         self._store.active_window = data
+        self._store.active_window_json = json_data
         LOG.debug("Active window updated: %s", data.get("caption", ""))
         self._active_win.Changed(json_data)
 
@@ -223,12 +238,14 @@ class BridgeObject(dbus.service.Object):
             return
         wid = data.get("internalId", "")
         self._store.windows[wid] = data
+        self._store.windows_changed()
         LOG.debug("Window added: %s (%s)", data.get("caption", ""), wid)
         self._windows.Added(json_data)
 
     @dbus.service.method(IFACE_BRIDGE, in_signature="s", out_signature="")
     def NotifyWindowRemoved(self, window_id):
-        self._store.windows.pop(str(window_id), None)
+        if self._store.windows.pop(str(window_id), None) is not None:
+            self._store.windows_changed()
         LOG.debug("Window removed: %s", window_id)
         self._windows.Removed(window_id)
 
@@ -241,14 +258,20 @@ class BridgeObject(dbus.service.Object):
         self._store.windows = {
             w.get("internalId", ""): w for w in data if isinstance(w, dict)
         }
+        self._store.windows_changed()
         LOG.debug("Window list replaced (%d windows)", len(self._store.windows))
 
     @dbus.service.method(IFACE_BRIDGE, in_signature="sss", out_signature="")
     def NotifyWindowPropertyChanged(self, window_id, property_name, json_value):
         wid = str(window_id)
+        prop = str(property_name)
         value = _parse_json(json_value)
-        if wid in self._store.windows and value is not None:
-            self._store.windows[wid][str(property_name)] = value
+        win = self._store.windows.get(wid)
+        if win is not None and value is not None:
+            if prop in win and win[prop] == value:
+                return  # no-op change; don't emit a redundant signal
+            win[prop] = value
+            self._store.windows_changed()
         LOG.debug("Property changed: %s.%s", wid, property_name)
         self._properties.Changed(window_id, property_name, json_value)
 
@@ -257,7 +280,7 @@ class BridgeObject(dbus.service.Object):
         data = _parse_json(json_data)
         if data is None:
             return
-        self._store.current_desktop = data
+        self._store.current_desktop_json = json_data
         LOG.debug("Desktop changed: %s", data)
         self._desktop.Changed(json_data)
 
@@ -265,7 +288,7 @@ class BridgeObject(dbus.service.Object):
     def UpdateDesktopList(self, json_array):
         data = _parse_json(json_array, fallback=[])
         if isinstance(data, list):
-            self._store.all_desktops = data
+            self._store.all_desktops_json = json_array
             LOG.debug("Desktop list updated (%d desktops)", len(data))
         else:
             LOG.error("UpdateDesktopList expected array, got %s", type(data).__name__)
@@ -279,15 +302,20 @@ class BridgeObject(dbus.service.Object):
     @dbus.service.method(IFACE_BRIDGE, in_signature="ss", out_signature="")
     def NotifyGeometryChanged(self, window_id, json_geometry):
         data = _parse_json(json_geometry)
-        if data is not None:
-            wid = str(window_id)
-            if wid in self._store.windows:
-                self._store.windows[wid].update(data)
+        if isinstance(data, dict):
+            win = self._store.windows.get(str(window_id))
+            if win is not None:
+                if all(win.get(k) == v for k, v in data.items()):
+                    return  # unchanged geometry
+                win.update(data)
+                self._store.windows_changed()
         LOG.debug("Geometry changed: %s", window_id)
         self._geometry.Changed(window_id, json_geometry)
 
     @dbus.service.method(IFACE_BRIDGE, in_signature="dd", out_signature="")
     def NotifyCursorMoved(self, x, y):
+        if x == self._store.cursor_x and y == self._store.cursor_y:
+            return
         self._store.cursor_x = float(x)
         self._store.cursor_y = float(y)
         LOG.debug("Cursor moved: %.0f, %.0f", x, y)

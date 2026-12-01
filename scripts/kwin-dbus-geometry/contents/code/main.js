@@ -2,38 +2,60 @@ var BRIDGE_SERVICE = "org.kde.kwin.Scripted";
 var BRIDGE_PATH = "/Bridge";
 var BRIDGE_IFACE = "org.kde.kwin.Scripted.Bridge";
 
+// While a window is being dragged/resized, frameGeometryChanged fires every
+// frame. Throttle those updates; the final geometry is always sent when the
+// interactive move/resize finishes.
+var INTERACTIVE_INTERVAL_MS = 33; // ~30 updates/s
+
 function serializeGeometry(w) {
+    var f = w.frameGeometry;
+    var b = w.bufferGeometry;
     return JSON.stringify({
-        x: w.frameGeometry ? w.frameGeometry.x : 0,
-        y: w.frameGeometry ? w.frameGeometry.y : 0,
-        width: w.frameGeometry ? w.frameGeometry.width : 0,
-        height: w.frameGeometry ? w.frameGeometry.height : 0,
-        bufferX: w.bufferGeometry ? w.bufferGeometry.x : 0,
-        bufferY: w.bufferGeometry ? w.bufferGeometry.y : 0,
-        bufferWidth: w.bufferGeometry ? w.bufferGeometry.width : 0,
-        bufferHeight: w.bufferGeometry ? w.bufferGeometry.height : 0
+        x: f ? f.x : 0,
+        y: f ? f.y : 0,
+        width: f ? f.width : 0,
+        height: f ? f.height : 0,
+        bufferX: b ? b.x : 0,
+        bufferY: b ? b.y : 0,
+        bufferWidth: b ? b.width : 0,
+        bufferHeight: b ? b.height : 0
     });
 }
 
 function connectGeometrySignals(w) {
-    w.frameGeometryChanged.connect(function() {
-        var windowId = w.internalId.toString();
+    var windowId = w.internalId.toString();
+    var lastJson = "";
+    var lastSent = 0;
+    var interactive = false;
+
+    function sendGeometry() {
         var json = serializeGeometry(w);
+        if (json === lastJson) return;
+        lastJson = json;
         callDBus(BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE, "NotifyGeometryChanged", windowId, json);
+    }
+
+    w.frameGeometryChanged.connect(function() {
+        if (interactive) {
+            var now = Date.now();
+            if (now - lastSent < INTERACTIVE_INTERVAL_MS) return;
+            lastSent = now;
+        }
+        sendGeometry();
     });
 
     w.interactiveMoveResizeStarted.connect(function() {
-        var windowId = w.internalId.toString();
+        interactive = true;
+        lastSent = 0;
         callDBus(BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE, "NotifyWindowPropertyChanged",
-            windowId, "interactiveMoveResize", JSON.stringify(true));
+            windowId, "interactiveMoveResize", "true");
     });
 
     w.interactiveMoveResizeFinished.connect(function() {
-        var windowId = w.internalId.toString();
+        interactive = false;
         callDBus(BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE, "NotifyWindowPropertyChanged",
-            windowId, "interactiveMoveResize", JSON.stringify(false));
-        var json = serializeGeometry(w);
-        callDBus(BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE, "NotifyGeometryChanged", windowId, json);
+            windowId, "interactiveMoveResize", "false");
+        sendGeometry();
     });
 }
 

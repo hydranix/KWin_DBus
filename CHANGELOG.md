@@ -1,5 +1,16 @@
 # Changelog
 
+## [Unreleased]
+
+### Performance
+
+- Bridge caches serialized JSON for `GetAll`, active window and desktop queries; caches are rebuilt only after a change.
+- Bridge drops no-op property, geometry and cursor updates instead of re-emitting identical signals.
+- Cursor script throttles by time (~30 Hz) instead of every 3rd event, so load no longer scales with mouse polling rate; identical positions are skipped.
+- Geometry script throttles updates during interactive move/resize (~30 Hz, final geometry always sent) and skips unchanged geometry.
+- Window list no longer stringifies, parses and re-stringifies each window.
+- Desktop switches no longer resend the full desktop list.
+
 ## [1.0.0] - 2026-02-28
 
 ### Initial Release

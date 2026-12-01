@@ -2,9 +2,33 @@ var BRIDGE_SERVICE = "org.kde.kwin.Scripted";
 var BRIDGE_PATH = "/Bridge";
 var BRIDGE_IFACE = "org.kde.kwin.Scripted.Bridge";
 
-function serializeWindow(w) {
-    if (!w) return "null";
-    return JSON.stringify({
+function serializeDesktops(w) {
+    var arr = [];
+    var ds = w.desktops;
+    if (ds) {
+        for (var i = 0; i < ds.length; i++) {
+            arr.push({
+                id: ds[i].id || "",
+                name: ds[i].name || "",
+                x11DesktopNumber: ds[i].x11DesktopNumber || 0
+            });
+        }
+    }
+    return arr;
+}
+
+function serializeActivities(w) {
+    var arr = [];
+    var acts = w.activities;
+    if (acts) {
+        for (var i = 0; i < acts.length; i++) arr.push(acts[i]);
+    }
+    return arr;
+}
+
+function windowToObject(w) {
+    var g = w.frameGeometry;
+    return {
         internalId: w.internalId ? w.internalId.toString() : "",
         caption: w.caption || "",
         resourceName: w.resourceName || "",
@@ -12,10 +36,10 @@ function serializeWindow(w) {
         windowRole: w.windowRole || "",
         desktopFileName: w.desktopFileName || "",
         pid: w.pid || 0,
-        x: w.frameGeometry ? w.frameGeometry.x : 0,
-        y: w.frameGeometry ? w.frameGeometry.y : 0,
-        width: w.frameGeometry ? w.frameGeometry.width : 0,
-        height: w.frameGeometry ? w.frameGeometry.height : 0,
+        x: g ? g.x : 0,
+        y: g ? g.y : 0,
+        width: g ? g.width : 0,
+        height: g ? g.height : 0,
         opacity: typeof w.opacity === "number" ? w.opacity : 1.0,
         active: !!w.active,
         fullScreen: !!w.fullScreen,
@@ -55,29 +79,13 @@ function serializeWindow(w) {
         stackingOrder: w.stackingOrder || 0,
         colorScheme: w.colorScheme || "",
         output: w.output ? w.output.name : "",
-        desktops: (function() {
-            var arr = [];
-            if (w.desktops) {
-                for (var i = 0; i < w.desktops.length; i++) {
-                    arr.push({
-                        id: w.desktops[i].id || "",
-                        name: w.desktops[i].name || "",
-                        x11DesktopNumber: w.desktops[i].x11DesktopNumber || 0
-                    });
-                }
-            }
-            return arr;
-        })(),
-        activities: (function() {
-            var arr = [];
-            if (w.activities) {
-                for (var i = 0; i < w.activities.length; i++) {
-                    arr.push(w.activities[i]);
-                }
-            }
-            return arr;
-        })()
-    });
+        desktops: serializeDesktops(w),
+        activities: serializeActivities(w)
+    };
+}
+
+function serializeWindow(w) {
+    return w ? JSON.stringify(windowToObject(w)) : "null";
 }
 
 workspace.windowActivated.connect(function(w) {
