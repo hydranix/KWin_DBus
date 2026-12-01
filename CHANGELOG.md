@@ -2,6 +2,10 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- When focus went to no window, the bridge rejected the `null` update and `/ActiveWindow Get()` kept returning the previously active window. It now returns `{}` and emits `Changed("{}")`.
+
 ### Performance
 
 - Bridge caches serialized JSON for `GetAll`, active window and desktop queries; caches are rebuilt only after a change.
@@ -10,6 +14,10 @@
 - Geometry script throttles updates during interactive move/resize (~30 Hz, final geometry always sent) and skips unchanged geometry.
 - Window list no longer stringifies, parses and re-stringifies each window.
 - Desktop switches no longer resend the full desktop list.
+- Cursor and geometry scripts use a `QTimer`-based trailing throttle, so the final cursor position / window geometry is always delivered (the previous leading-edge throttle could drop it).
+- Geometry script coalesces all geometry changes (not just interactive move/resize) through one shared timer, and frees per-window state on close.
+- Window properties script skips unchanged values before calling D-Bus, coalesces rapid caption changes (~10 Hz), caches window ids, and is table-driven.
+- Active window script skips re-sending an unchanged window.
 
 ## [1.0.0] - 2026-02-28
 

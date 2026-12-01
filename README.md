@@ -89,8 +89,8 @@ qdbus6 org.kde.KWin /KWin reconfigure
 
 | Type | Name | Signature | Description |
 |------|------|-----------|-------------|
-| Method | `Get` | `() → s` | Get current active window as JSON |
-| Signal | `Changed` | `(s json)` | Emitted when active window changes |
+| Method | `Get` | `() → s` | Get current active window as JSON (`{}` when no window is active) |
+| Signal | `Changed` | `(s json)` | Emitted when active window changes (`{}` when focus goes to no window) |
 
 ### Windows — `/Windows`
 

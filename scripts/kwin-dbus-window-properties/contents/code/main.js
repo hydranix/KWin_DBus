@@ -2,20 +2,20 @@ var BRIDGE_SERVICE = "org.kde.kwin.Scripted";
 var BRIDGE_PATH = "/Bridge";
 var BRIDGE_IFACE = "org.kde.kwin.Scripted.Bridge";
 
-function sendPropertyChanged(w, propertyName, value) {
-    var windowId = w.internalId ? w.internalId.toString() : "";
-    callDBus(BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE,
-        "NotifyWindowPropertyChanged", windowId, propertyName, JSON.stringify(value));
-}
+// Some apps (terminals, browsers, progress indicators) rewrite their caption
+// many times per second. Caption updates are coalesced per window and the
+// latest value is sent when the interval ends.
+var CAPTION_INTERVAL_MS = 100;
 
 function serializeDesktops(w) {
     var arr = [];
-    if (w.desktops) {
-        for (var i = 0; i < w.desktops.length; i++) {
+    var ds = w.desktops;
+    if (ds) {
+        for (var i = 0; i < ds.length; i++) {
             arr.push({
-                id: w.desktops[i].id || "",
-                name: w.desktops[i].name || "",
-                x11DesktopNumber: w.desktops[i].x11DesktopNumber || 0
+                id: ds[i].id || "",
+                name: ds[i].name || "",
+                x11DesktopNumber: ds[i].x11DesktopNumber || 0
             });
         }
     }
@@ -24,132 +24,139 @@ function serializeDesktops(w) {
 
 function serializeActivities(w) {
     var arr = [];
-    if (w.activities) {
-        for (var i = 0; i < w.activities.length; i++) {
-            arr.push(w.activities[i]);
-        }
+    var acts = w.activities;
+    if (acts) {
+        for (var i = 0; i < acts.length; i++) arr.push(acts[i]);
     }
     return arr;
 }
 
-// Safely connect a signal — if the signal doesn't exist, log and skip
-function safeConnect(obj, signalName, handler) {
-    try {
-        if (obj[signalName] && typeof obj[signalName].connect === "function") {
-            obj[signalName].connect(handler);
-        }
-    } catch (e) {
-        // Signal may not exist on this KWin version
+function bool(name) {
+    return function(w) { return !!w[name]; };
+}
+
+function str(name) {
+    return function(w) { return w[name] || ""; };
+}
+
+// [signal, property name reported to the bridge, value getter]
+var PROPERTIES = [
+    ["captionChanged", "caption", str("caption")],
+    ["minimizedChanged", "minimized", bool("minimized")],
+    ["fullScreenChanged", "fullScreen", bool("fullScreen")],
+    ["maximizedChanged", "maximized", function(w) {
+        return {
+            horizontally: !!w.maximizedHorizontally,
+            vertically: !!w.maximizedVertically
+        };
+    }],
+    ["activeChanged", "active", bool("active")],
+    ["keepAboveChanged", "keepAbove", bool("keepAbove")],
+    ["keepBelowChanged", "keepBelow", bool("keepBelow")],
+    ["shadeChanged", "shade", bool("shade")],
+    ["opacityChanged", "opacity", function(w) {
+        return typeof w.opacity === "number" ? w.opacity : 1.0;
+    }],
+    ["desktopsChanged", "desktops", serializeDesktops],
+    ["activitiesChanged", "activities", serializeActivities],
+    ["skipTaskbarChanged", "skipTaskbar", bool("skipTaskbar")],
+    ["skipPagerChanged", "skipPager", bool("skipPager")],
+    ["skipSwitcherChanged", "skipSwitcher", bool("skipSwitcher")],
+    ["windowClassChanged", "resourceClass", str("resourceClass")],
+    ["windowRoleChanged", "windowRole", str("windowRole")],
+    ["noBorderChanged", "noBorder", bool("noBorder")],
+    ["hiddenChanged", "hidden", bool("hidden")],
+    ["unresponsiveChanged", "unresponsive", bool("unresponsive")],
+    ["outputChanged", "output", function(w) { return w.output ? w.output.name : ""; }],
+    ["desktopFileNameChanged", "desktopFileName", str("desktopFileName")],
+    ["tileChanged", "tile", function(w) {
+        var t = w.tile;
+        return t ? {
+            x: t.x || 0,
+            y: t.y || 0,
+            width: t.width || 0,
+            height: t.height || 0
+        } : null;
+    }],
+    ["colorSchemeChanged", "colorScheme", str("colorScheme")],
+    ["decorationChanged", "decoration", bool("decoration")],
+    ["closeableChanged", "closeable", bool("closeable")]
+];
+
+var states = {};          // windowId -> { window, last: { prop: json } }
+var pendingCaptions = {}; // windowId -> true
+
+var captionTimer = new QTimer();
+captionTimer.singleShot = true;
+captionTimer.interval = CAPTION_INTERVAL_MS;
+
+// Send a property only if its serialized value differs from the last one
+// sent for this window. Returns true if a D-Bus call was made.
+function sendProperty(windowId, propertyName, getter) {
+    var s = states[windowId];
+    if (!s) return false;
+    var json = JSON.stringify(getter(s.window));
+    if (s.last[propertyName] === json) return false;
+    s.last[propertyName] = json;
+    callDBus(BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE,
+        "NotifyWindowPropertyChanged", windowId, propertyName, json);
+    return true;
+}
+
+var captionGetter = str("caption");
+
+captionTimer.timeout.connect(function() {
+    var ids = pendingCaptions;
+    pendingCaptions = {};
+    var sent = false;
+    for (var id in ids) {
+        if (sendProperty(id, "caption", captionGetter)) sent = true;
     }
+    // Keep pacing while captions are still changing.
+    if (sent) captionTimer.start();
+});
+
+function onCaptionChanged(windowId) {
+    if (!captionTimer.active) {
+        sendProperty(windowId, "caption", captionGetter);
+        captionTimer.start();
+        return;
+    }
+    pendingCaptions[windowId] = true;
 }
 
 function connectWindowSignals(w) {
-    safeConnect(w, "captionChanged", function() {
-        sendPropertyChanged(w, "caption", w.caption || "");
-    });
+    if (!w.internalId) return;
+    var windowId = w.internalId.toString();
+    var s = { window: w, last: {} };
+    states[windowId] = s;
 
-    safeConnect(w, "minimizedChanged", function() {
-        sendPropertyChanged(w, "minimized", !!w.minimized);
-    });
+    PROPERTIES.forEach(function(p) {
+        var signalName = p[0];
+        var propertyName = p[1];
+        var getter = p[2];
+        var sig;
+        try {
+            sig = w[signalName];
+        } catch (e) {
+            return;
+        }
+        // Signal may not exist on this KWin version
+        if (!sig || typeof sig.connect !== "function") return;
 
-    safeConnect(w, "fullScreenChanged", function() {
-        sendPropertyChanged(w, "fullScreen", !!w.fullScreen);
-    });
+        // Seed with the current value so the first notification is only
+        // sent if something actually changed.
+        try {
+            s.last[propertyName] = JSON.stringify(getter(w));
+        } catch (e) {
+            // leave unseeded
+        }
 
-    safeConnect(w, "maximizedChanged", function() {
-        sendPropertyChanged(w, "maximized", {
-            horizontally: !!w.maximizedHorizontally,
-            vertically: !!w.maximizedVertically
-        });
-    });
-
-    safeConnect(w, "activeChanged", function() {
-        sendPropertyChanged(w, "active", !!w.active);
-    });
-
-    safeConnect(w, "keepAboveChanged", function() {
-        sendPropertyChanged(w, "keepAbove", !!w.keepAbove);
-    });
-
-    safeConnect(w, "keepBelowChanged", function() {
-        sendPropertyChanged(w, "keepBelow", !!w.keepBelow);
-    });
-
-    safeConnect(w, "shadeChanged", function() {
-        sendPropertyChanged(w, "shade", !!w.shade);
-    });
-
-    safeConnect(w, "opacityChanged", function() {
-        sendPropertyChanged(w, "opacity", typeof w.opacity === "number" ? w.opacity : 1.0);
-    });
-
-    safeConnect(w, "desktopsChanged", function() {
-        sendPropertyChanged(w, "desktops", serializeDesktops(w));
-    });
-
-    safeConnect(w, "activitiesChanged", function() {
-        sendPropertyChanged(w, "activities", serializeActivities(w));
-    });
-
-    safeConnect(w, "skipTaskbarChanged", function() {
-        sendPropertyChanged(w, "skipTaskbar", !!w.skipTaskbar);
-    });
-
-    safeConnect(w, "skipPagerChanged", function() {
-        sendPropertyChanged(w, "skipPager", !!w.skipPager);
-    });
-
-    safeConnect(w, "skipSwitcherChanged", function() {
-        sendPropertyChanged(w, "skipSwitcher", !!w.skipSwitcher);
-    });
-
-    safeConnect(w, "windowClassChanged", function() {
-        sendPropertyChanged(w, "resourceClass", w.resourceClass || "");
-    });
-
-    safeConnect(w, "windowRoleChanged", function() {
-        sendPropertyChanged(w, "windowRole", w.windowRole || "");
-    });
-
-    safeConnect(w, "noBorderChanged", function() {
-        sendPropertyChanged(w, "noBorder", !!w.noBorder);
-    });
-
-    safeConnect(w, "hiddenChanged", function() {
-        sendPropertyChanged(w, "hidden", !!w.hidden);
-    });
-
-    safeConnect(w, "unresponsiveChanged", function() {
-        sendPropertyChanged(w, "unresponsive", !!w.unresponsive);
-    });
-
-    safeConnect(w, "outputChanged", function() {
-        sendPropertyChanged(w, "output", w.output ? w.output.name : "");
-    });
-
-    safeConnect(w, "desktopFileNameChanged", function() {
-        sendPropertyChanged(w, "desktopFileName", w.desktopFileName || "");
-    });
-
-    safeConnect(w, "tileChanged", function() {
-        sendPropertyChanged(w, "tile", w.tile ? {
-            x: w.tile.x || 0,
-            y: w.tile.y || 0,
-            width: w.tile.width || 0,
-            height: w.tile.height || 0
-        } : null);
-    });
-
-    safeConnect(w, "colorSchemeChanged", function() {
-        sendPropertyChanged(w, "colorScheme", w.colorScheme || "");
-    });
-
-    safeConnect(w, "decorationChanged", function() {
-        sendPropertyChanged(w, "decoration", !!w.decoration);
-    });
-
-    safeConnect(w, "closeableChanged", function() {
-        sendPropertyChanged(w, "closeable", !!w.closeable);
+        if (propertyName === "caption") {
+            sig.connect(function() { onCaptionChanged(windowId); });
+        } else {
+            sig.connect(function() { sendProperty(windowId, propertyName, getter); });
+        }
     });
 }
 
@@ -160,6 +167,12 @@ for (var i = 0; i < windows.length; i++) {
 }
 
 // Connect signals on newly added windows
-workspace.windowAdded.connect(function(w) {
-    connectWindowSignals(w);
+workspace.windowAdded.connect(connectWindowSignals);
+
+// Drop state for closed windows
+workspace.windowRemoved.connect(function(w) {
+    if (!w.internalId) return;
+    var windowId = w.internalId.toString();
+    delete pendingCaptions[windowId];
+    delete states[windowId];
 });

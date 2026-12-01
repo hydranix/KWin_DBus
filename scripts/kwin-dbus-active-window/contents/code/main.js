@@ -88,14 +88,18 @@ function serializeWindow(w) {
     return w ? JSON.stringify(windowToObject(w)) : "null";
 }
 
-workspace.windowActivated.connect(function(w) {
+var lastJson = "";
+
+function sendActiveWindow(w) {
     var json = serializeWindow(w);
+    if (json === lastJson) return; // re-activation of an unchanged window
+    lastJson = json;
     callDBus(BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE, "UpdateActiveWindow", json);
-});
+}
+
+workspace.windowActivated.connect(sendActiveWindow);
 
 // Send initial active window on script load
-var initial = workspace.activeWindow;
-if (initial) {
-    var json = serializeWindow(initial);
-    callDBus(BRIDGE_SERVICE, BRIDGE_PATH, BRIDGE_IFACE, "UpdateActiveWindow", json);
+if (workspace.activeWindow) {
+    sendActiveWindow(workspace.activeWindow);
 }

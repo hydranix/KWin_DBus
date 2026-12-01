@@ -223,12 +223,22 @@ class BridgeObject(dbus.service.Object):
 
     @dbus.service.method(IFACE_BRIDGE, in_signature="s", out_signature="")
     def UpdateActiveWindow(self, json_data):
-        data = _parse_json(json_data)
-        if data is None:
+        invalid = object()
+        data = _parse_json(json_data, fallback=invalid)
+        if data is invalid:
+            return
+        if not isinstance(data, dict):
+            # JSON null: focus went to nothing (e.g. desktop clicked, last
+            # window closed). Report "no active window" as an empty object,
+            # the same value Get() returns before any window is known.
+            data = None
+            json_data = "{}"
+        if json_data == self._store.active_window_json:
             return
         self._store.active_window = data
         self._store.active_window_json = json_data
-        LOG.debug("Active window updated: %s", data.get("caption", ""))
+        LOG.debug("Active window updated: %s",
+                  data.get("caption", "") if data else "<none>")
         self._active_win.Changed(json_data)
 
     @dbus.service.method(IFACE_BRIDGE, in_signature="s", out_signature="")
